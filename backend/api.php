@@ -878,11 +878,11 @@ function settle_payment(string $reference): array
 
         if ($pStatus === 'success') {
             $currency = strtoupper(env('PAYSTACK_CURRENCY', 'NGN'));
-            if ((int)($data['amount'] ?? 0) !== kobo($r['amount']) || strtoupper((string)($data['currency'] ?? '')) !== $currency) {
+            if ((int)($data['requested_amount'] ?? 0) !== kobo($r['amount']) || strtoupper((string)($data['currency'] ?? '')) !== $currency) {
                 $pdo->prepare("UPDATE payment_requests SET status='failed', gateway_response=? WHERE id=?")
                     ->execute(['Amount or currency mismatch', $r['id']]);
                 $pdo->commit();
-                error_log("Studious: amount/currency mismatch for {$reference}");print_r($verified);
+                error_log("Studious: amount/currency mismatch for {$reference}");
                 return ['status' => 'failed', 'message' => 'The amount paid does not match the selected plan. Contact support with your reference.'] + payment_view($r);
             }
             // Stack on top of any subscription that is still running.
