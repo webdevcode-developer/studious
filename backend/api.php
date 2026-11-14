@@ -883,7 +883,7 @@ function settle_payment(string $reference): array
                     ->execute(['Amount or currency mismatch', $r['id']]);
                 $pdo->commit();
                 error_log("Studious: amount/currency mismatch for {$reference}");
-                return ['status' => 'failed', 'message' => 'The amount paid does not match the selected plan. Contact support with your reference.'] + payment_view($r);
+                return ['status' => 'failed', 'message' => $data['amount'].kobo($r['amount']).'The amount paid does not match the selected plan. Contact support with your reference.'] + payment_view($r);
             }
             // Stack on top of any subscription that is still running.
             $s = $pdo->prepare("SELECT MAX(ends_at) FROM subscriptions WHERE user_id=? AND status='active' AND ends_at>NOW()");
