@@ -1,0 +1,22 @@
+{
+  "id": "./",
+  "name": "Studious — campus library",
+  "short_name": "Studious",
+  "description": "Past questions, study materials and timed practice for tertiary students.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f6f4ee",
+  "theme_color": "#15213b",
+  "categories": ["education"],
+  "icons": [
+    { "src": "assets/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "assets/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "assets/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Practice", "url": "./#/practice" },
+    { "name": "Past questions", "url": "./#/questions" },
+    { "name": "Upload a paper", "url": "./#/upload" }
+  ]
+}
