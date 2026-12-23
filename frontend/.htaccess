@@ -7,3 +7,7 @@ DirectoryIndex index.html
 <IfModule mod_headers.c>
     Header set Cache-Control "no-cache"
 </IfModule>
+
+AddType application/manifest+json .webmanifest
+AddType text/javascript .js
+AddType font/woff2 .woff2
