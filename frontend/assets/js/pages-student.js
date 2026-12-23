@@ -351,7 +351,7 @@ export const studentForms = {
       const fd = new FormData(f);
       fd.delete('files');
       const files = await Promise.all([...input.files].map(shrink));
-      if (files.reduce((n, x) => n + x.size, 0) > 20 * 1048576) throw new Error('These files add up to more than 20 MB. Upload fewer at a time.');
+      if (files.reduce((n, x) => n + x.size, 0) > 100 * 1048576) throw new Error('These files add up to more than 100 MB. Upload fewer at a time.');
       files.forEach((x) => fd.append('files[]', x));
       const bar = $('#upProgress');
       bar.hidden = false;
