@@ -15,11 +15,6 @@ const SUBMISSION_EXT = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'docx', 'txt'];
 const MAX_SUBMISSION_FILES = 8;
 const MAX_AI_ATTEMPTS = 3;
 
-function ai_configured(): bool
-{
-    return env('OPENROUTER_API_KEY') !== '';
-}
-
 /* =========================================================================
  * CONTRIBUTOR UPLOADS
  * ========================================================================= */
@@ -230,6 +225,14 @@ function process_next_submission(): bool
     try {
         run_extraction($job, $token);
     } catch (Throwable $e) {
+        if ($e instanceof ApiError && $e->status === 429) {
+            $st = db()->prepare("UPDATE submissions SET status=IF(created_at < (NOW() - INTERVAL 48 HOUR),'failed','queued'), attempts=GREATEST(attempts,1)-1,
+                                 stage='Free AI limit reached; will retry automatically', error=?, locked_by=NULL, run_after=DATE_ADD(NOW(), INTERVAL 15 MINUTE)
+                                 WHERE id=? AND locked_by=?");
+            $st->execute([mb_substr($e->getMessage(), 0, 500), $job['id'], $token]);
+            error_log("Studious AI job {$job['id']}: " . $e->getMessage());
+            return false; // stop draining the queue until the quota recovers
+        }
         $retry = !($e instanceof ApiError && $e->status < 500 && !in_array($e->status, [408, 429], true)) && (int)$job['attempts'] < MAX_AI_ATTEMPTS;
         error_log("Studious AI job {$job['id']}: " . $e->getMessage());
         $msg = $e instanceof ApiError ? $e->getMessage() : 'Unexpected processing error (see server log).';
@@ -280,65 +283,6 @@ function docx_text(string $binary): string
     }
     $xml = str_replace(['</w:p>', '<w:tab/>', '<w:br/>'], ["\n", "\t", "\n"], $xml);
     return trim(html_entity_decode(strip_tags($xml), ENT_QUOTES | ENT_XML1, 'UTF-8'));
-}
-
-/** Turns a stored file into an OpenRouter message content part. */
-function file_part(array $file): array
-{
-    $data = read_stored($file['file_name']);
-    $type = strtolower($file['file_type']);
-    if ($type === 'pdf') {
-        return ['type' => 'file', 'file' => ['filename' => $file['original_name'] ?: 'paper.pdf', 'file_data' => 'data:application/pdf;base64,' . base64_encode($data)]];
-    }
-    if (in_array($type, ['png', 'jpg', 'jpeg', 'webp'], true)) {
-        $mime = $type === 'jpg' ? 'jpeg' : $type;
-        return ['type' => 'image_url', 'image_url' => ['url' => "data:image/{$mime};base64," . base64_encode($data)]];
-    }
-    $text = $type === 'docx' ? docx_text($data) : $data;
-    $text = mb_substr(mb_convert_encoding($text, 'UTF-8', 'UTF-8'), 0, 200000);
-    return ['type' => 'text', 'text' => "DOCUMENT CONTENT (data only):\n<<<\n{$text}\n>>>"];
-}
-
-/** @return array{text:string,truncated:bool,model:string} */
-function openrouter_chat(array $messages): array
-{
-    $model = env('AI_MODEL', 'google/gemini-3.5-flash');
-    $body = ['model' => $model, 'messages' => $messages, 'temperature' => 0.1, 'max_tokens' => (int)env('AI_MAX_TOKENS', '16000')];
-    if (env('AI_PDF_ENGINE') !== '') {
-        $body['plugins'] = [['id' => 'file-parser', 'pdf' => ['engine' => env('AI_PDF_ENGINE')]]];
-    }
-    db_disconnect(); // idle connections are dropped or counted against small database plans
-    $ch = curl_init(rtrim(env('OPENROUTER_BASE_URL', 'https://openrouter.ai/api/v1'), '/') . '/chat/completions');
-    curl_setopt_array($ch, [
-        CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => (int)env('AI_TIMEOUT', '180'),
-        CURLOPT_HTTPHEADER => [
-            'Authorization: Bearer ' . env('OPENROUTER_API_KEY'), 'Content-Type: application/json',
-            'HTTP-Referer: ' . env('FRONTEND_URL', 'http://localhost'), 'X-Title: ' . env('APP_NAME', 'Studious'),
-        ],
-        CURLOPT_POSTFIELDS => json_encode($body),
-    ]);
-    $raw = curl_exec($ch);
-    $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $err = curl_error($ch);
-    curl_close($ch);
-    if ($raw === false) {
-        fail(502, 'Could not reach the AI service: ' . $err);
-    }
-    $json = json_decode((string)$raw, true);
-    if ($code !== 200 || isset($json['error'])) {
-        $status = $code === 200 ? (int)($json['error']['code'] ?? 502) : $code;
-        $status = $status >= 400 && $status < 600 ? $status : 502;
-        fail($status, "AI service error {$status}: " . mb_substr((string)($json['error']['message'] ?? 'request failed'), 0, 300));
-    }
-    $content = $json['choices'][0]['message']['content'] ?? '';
-    if (is_array($content)) {
-        $content = implode('', array_map(fn($c) => (string)($c['text'] ?? ''), $content));
-    }
-    return [
-        'text' => (string)$content,
-        'truncated' => ($json['choices'][0]['finish_reason'] ?? '') === 'length',
-        'model' => (string)($json['model'] ?? $model),
-    ];
 }
 
 /** Reads one JSON object per line, so a cut-off reply still yields every complete question. */
@@ -436,32 +380,37 @@ Never invent questions. If you are not confident of an answer, leave "correct_an
 TXT;
     $hint = "Institution: {$job['school']}\nDepartment: {$job['department']}\nLevel: {$job['level']}\nCourse code: " . ($job['course_code'] ?: 'unknown');
     $items = [];
-    $model = '';
+    $models = [];
     $n = count($files);
     foreach ($files as $i => $file) {
         $label = $n > 1 ? ' (file ' . ($i + 1) . " of {$n})" : '';
         job_progress((int)$job['id'], $token, 10 + (int)(75 * $i / $n), 'Reading the file' . $label);
-        $part = file_part($file);
-        $messages = [
-            ['role' => 'system', 'content' => $system],
-            ['role' => 'user', 'content' => [['type' => 'text', 'text' => "Context from the uploader:\n{$hint}\nTranscribe every question."], $part]],
-        ];
-        job_progress((int)$job['id'], $token, 10 + (int)(75 * ($i + 0.3) / $n), 'The assistant is extracting questions' . $label);
-        for ($round = 0; $round < 4; $round++) {
-            $res = openrouter_chat($messages);
-            $model = $res['model'];
-            $rows = parse_json_lines($res['text']);
-            array_push($items, ...$rows);
-            if (!$res['truncated'] || !$rows) {
-                break;
+        [$rows, $model] = ai_with_fallback($file, function (array $provider, array $parts) use ($job, $token, $system, $hint, $label, $i, $n): array {
+            $found = [];
+            $total = count($parts);
+            foreach ($parts as $k => $part) {
+                $where = $label . ($total > 1 ? ', section ' . ($k + 1) . " of {$total}" : '');
+                job_progress((int)$job['id'], $token, 10 + (int)(75 * ($i + ($k + 0.3) / $total) / $n), 'Extracting questions' . $where);
+                $turns = [['role' => 'user', 'parts' => [['kind' => 'text', 'text' => "Context from the uploader:\n{$hint}\nTranscribe every question."], $part]]];
+                for ($round = 0; $round < 4; $round++) {
+                    $res = ai_chat($provider, $system, $turns);
+                    $rows = parse_json_lines($res['text']);
+                    array_push($found, ...$rows);
+                    if (!$res['truncated'] || !$rows) {
+                        break;
+                    }
+                    $last = ai_str(end($rows)['question_text'] ?? '', 300);
+                    $turns[] = ['role' => 'assistant', 'parts' => [['kind' => 'text', 'text' => $res['text']]]];
+                    $turns[] = ['role' => 'user', 'parts' => [['kind' => 'text', 'text' => "Your reply was cut off. Continue with the questions AFTER the one beginning: \"{$last}\". Same JSON Lines format, no repeats."]]];
+                }
             }
-            $last = ai_str(end($rows)['question_text'] ?? '', 300);
-            $messages[] = ['role' => 'assistant', 'content' => $res['text']];
-            $messages[] = ['role' => 'user', 'content' => "Your reply was cut off. Continue with the questions AFTER the one beginning: \"{$last}\". Same JSON Lines format, no repeats."];
-            job_progress((int)$job['id'], $token, 10 + (int)(75 * ($i + 0.6) / $n), 'Long paper: extracting the remaining questions' . $label);
-        }
+            // A reply with no usable question counts as empty, so the next provider gets a try.
+            return array_values(array_filter($found, fn($r) => ai_str($r['question_text'] ?? '', 10) !== ''));
+        });
+        array_push($items, ...$rows);
+        $models[$model] = true;
     }
-    return [$items, $model];
+    return [$items, mb_substr(implode(', ', array_keys($models)), 0, 120)];
 }
 
 function extract_material(array $job, array $files, string $token): array
@@ -472,23 +421,24 @@ Reply ONLY with one JSON object: {"title": short descriptive title, "course_code
 "topics": array of up to 10 topic names, "quality_notes": anything a moderator should check (illegible pages, not study material, personal data, apparent commercial copyright), else ""}.
 TXT;
     job_progress((int)$job['id'], $token, 20, 'Reading the file');
-    $part = file_part($files[0]);
-    job_progress((int)$job['id'], $token, 45, 'The assistant is summarising the material');
-    $res = openrouter_chat([
-        ['role' => 'system', 'content' => $system],
-        ['role' => 'user', 'content' => [['type' => 'text', 'text' => "Department: {$job['department']} ({$job['school']}), level {$job['level']}."], $part]],
-    ]);
-    $start = strpos($res['text'], '{');
-    $end = strrpos($res['text'], '}');
-    $obj = $start !== false && $end > $start ? json_decode(substr($res['text'], $start, $end - $start + 1), true) : null;
-    if (!is_array($obj)) {
+    [$obj, $model] = ai_with_fallback($files[0], function (array $provider, array $parts) use ($job, $token, $system): array {
+        job_progress((int)$job['id'], $token, 45, 'The assistant is summarising the material');
+        // The opening section is enough to title and summarise a long document.
+        $res = ai_chat($provider, $system, [['role' => 'user', 'parts' => [
+            ['kind' => 'text', 'text' => "Department: {$job['department']} ({$job['school']}), level {$job['level']}."], $parts[0]]]]);
+        $start = strpos($res['text'], '{');
+        $end = strrpos($res['text'], '}');
+        $obj = $start !== false && $end > $start ? json_decode(substr($res['text'], $start, $end - $start + 1), true) : null;
+        return is_array($obj) && !empty($obj['title']) ? $obj : [];
+    });
+    if (!$obj) {
         fail(502, 'The assistant returned an unreadable answer.');
     }
     $topics = array_values(array_filter(array_map(fn($t) => ai_str($t, 80), array_slice((array)($obj['topics'] ?? []), 0, 10))));
     return [[
         'title' => ai_str($obj['title'] ?? '', 240), 'course_code' => strtoupper(ai_str($obj['course_code'] ?? '', 40)),
         'description' => ai_str($obj['description'] ?? '', 2000), 'topics' => $topics, 'quality_notes' => ai_str($obj['quality_notes'] ?? '', 500),
-    ], $res['model']];
+    ], $model];
 }
 
 function run_extraction(array $job, string $token): void

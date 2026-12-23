@@ -47,7 +47,7 @@ Every secret and setting lives in `.env` (see `.env.example` for the full, comme
 | `AUTO_SETUP` | Create database/tables/seed on first request (default `true`) |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | First administrator (created once, never overwritten) |
 | `PAYSTACK_SECRET_KEY`, `PAYSTACK_CURRENCY` | Paystack |
-| `GOOGLE_SERVICE_ACCOUNT_JSON`, `GOOGLE_DRIVE_FOLDER_ID` | Private file storage for production |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `GOOGLE_DRIVE_FOLDER_ID` | Private file storage in your Google Drive (see below) |
 
 The frontend contains **no secrets**; its only setting is `API_BASE_URL` (`frontend/.env.example`).
 
@@ -72,17 +72,32 @@ Subscriptions are one-time passes with a fixed duration (not auto-renewing).
 
 **4. Wire the URLs together.** On Render set `FRONTEND_URL` and `ALLOWED_ORIGINS` to the Netlify URL and `API_URL` to the Render URL. Add the Paystack webhook URL.
 
-## AI extraction (OpenRouter)
+## AI extraction (free)
 
-Upload → queued → worker reads it → questions/material details are stored as *pending* → an admin edits and approves.
-Nothing is visible to students before approval.
+Upload → queued → worker reads it → results are stored as *pending* → an admin edits and approves.
 
-1. Create a key at https://openrouter.ai/keys, add credit, and set `OPENROUTER_API_KEY`.
-2. `AI_MODEL` chooses the model (default `google/gemini-3.5-flash`; it must accept images and files). For poor scans try `AI_PDF_ENGINE=mistral-ocr` (charged per page).
-3. **Docker / Render** starts the worker automatically. **XAMPP / shared hosting:** either run `php backend/worker.php` in a terminal, schedule `php backend/worker.php --once`, or do nothing: with `AI_INLINE_FALLBACK=true` the web server processes the job after replying.
-4. Without a key, uploads go straight to manual review.
+| Order | Provider | Key | Reads |
+|---|---|---|---|
+| 1 | Google Gemini free tier | `GEMINI_API_KEY` from https://aistudio.google.com/apikey | PDFs and photos directly |
+| 2 | Groq free plan | `GROQ_API_KEY` from https://console.groq.com/keys | photos; PDFs/DOCX as locally extracted text |
+| 3 | OpenRouter free models | `OPENROUTER_API_KEY` | locally extracted text only (no credit needed) |
 
-Uploaded files are sent to OpenRouter and the model provider. Say so in your privacy notice.
+One key is enough. When a free limit is hit the job waits and retries by itself. Local extraction (poppler + Tesseract) is included in the Docker image; on XAMPP install them only if you want the backups to read PDFs and scans.
+
+Check the setup with `php backend/worker.php --check`. **Docker / Render** runs the worker automatically; on **XAMPP** run `php backend/worker.php`, or leave `AI_INLINE_FALLBACK=true`.
+
+**Privacy:** free tiers may use what you send to improve their products (Google says so for Gemini's). State this in your privacy notice and upload nothing confidential.
+
+## Google Drive storage
+
+Uses your own Google account (OAuth), since service accounts have no storage quota.
+
+1. https://console.cloud.google.com: create a project and enable **Google Drive API**.
+2. **Google Auth Platform**: audience *External*; then **Publish app** (in *Testing*, the token expires after 7 days).
+3. **Clients → Create client → Web application**, redirect URI `https://developers.google.com/oauthplayground`.
+4. https://developers.google.com/oauthplayground → gear icon → *Use your own OAuth credentials* → paste ID and secret → scope `https://www.googleapis.com/auth/drive` → authorise → *Exchange authorization code for tokens* → copy the **refresh token**.
+5. Create a Drive folder; the ID is the last part of its URL.
+6. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `GOOGLE_DRIVE_FOLDER_ID`.
 
 ## Institutions and departments
 

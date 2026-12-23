@@ -12,6 +12,30 @@ if (PHP_SAPI !== 'cli') {
 }
 require __DIR__ . '/api.php';
 
+// Setup check: php worker.php --check
+if (in_array('--check', $argv, true)) {
+    echo 'AI providers : ' . (implode(', ', array_map(fn($p) => "{$p['name']}/{$p['model']}", ai_providers())) ?: 'NONE (add GEMINI_API_KEY)') . PHP_EOL;
+    foreach (['pdftotext', 'pdftoppm', 'tesseract'] as $tool) {
+        echo str_pad($tool, 13) . ': ' . (tool_path($tool) ?: 'not installed (only needed for the fallback providers)') . PHP_EOL;
+    }
+    if (!drive_configured()) {
+        echo 'Google Drive : not configured, files are stored in ' . upload_dir() . PHP_EOL;
+    } else {
+        try {
+            $key = null;
+            $tmp = tempnam(sys_get_temp_dir(), 'chk');
+            file_put_contents($tmp, 'Studious connection test. Safe to delete.');
+            $key = drive_upload($tmp, 'studious-connection-test.txt', 'text/plain');
+            unlink($tmp);
+            drive_read(substr($key, 6));
+            echo 'Google Drive : OK, a small test file was uploaded and read back' . PHP_EOL;
+        } catch (Throwable $e) {
+            echo 'Google Drive : FAILED - ' . $e->getMessage() . PHP_EOL;
+        }
+    }
+    exit(0);
+}
+
 $once = in_array('--once', $argv, true);
 $started = time();
 do {

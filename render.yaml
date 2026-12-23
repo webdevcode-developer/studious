@@ -46,17 +46,25 @@ services:
         sync: false
       - key: TOKEN_TTL_DAYS
         value: "30"
-      - key: OPENROUTER_API_KEY    # https://openrouter.ai/keys
+      - key: GEMINI_API_KEY        # free: https://aistudio.google.com/apikey
+        sync: false
+      - key: GROQ_API_KEY          # optional free backup: https://console.groq.com/keys
+        sync: false
+      - key: OPENROUTER_API_KEY    # optional free backup: https://openrouter.ai/keys
         sync: false
       - key: AI_MODEL
-        value: google/gemini-3.5-flash
+        value: openrouter/free
       - key: UPLOADS_PER_DAY
         value: "10"
       - key: PAYSTACK_SECRET_KEY
         sync: false
       - key: PAYSTACK_CURRENCY
         value: NGN
-      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REFRESH_TOKEN
         sync: false
       - key: GOOGLE_DRIVE_FOLDER_ID
         sync: false

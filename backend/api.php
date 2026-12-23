@@ -795,7 +795,9 @@ function user_has_access(array $user): bool
 
 function drive_configured(): bool
 {
-    return env('GOOGLE_SERVICE_ACCOUNT_JSON') !== '' || env('GOOGLE_SERVICE_ACCOUNT_FILE') !== '';
+    return env('GOOGLE_CLIENT_ID') !== ''
+        && env('GOOGLE_CLIENT_SECRET') !== ''
+        && env('GOOGLE_REFRESH_TOKEN') !== '';
 }
 
 function drive_token(): string
@@ -804,47 +806,42 @@ function drive_token(): string
     if ($cached !== null && $expires > time() + 60) {
         return $cached;
     }
-    $raw = env('GOOGLE_SERVICE_ACCOUNT_JSON');
-    if ($raw === '') {
-        $path = env('GOOGLE_SERVICE_ACCOUNT_FILE');
-        if ($path !== '' && is_file($path)) {
-            $raw = (string)file_get_contents($path);
-        }
+
+    $clientId     = env('GOOGLE_CLIENT_ID');
+    $clientSecret = env('GOOGLE_CLIENT_SECRET');
+    $refreshToken = env('GOOGLE_REFRESH_TOKEN');
+
+    if ($clientId === '' || $clientSecret === '' || $refreshToken === '') {
+        fail(503, 'Google Drive OAuth credentials are not configured correctly.');
     }
-    $sa = json_decode($raw, true);
-    if (!is_array($sa) || empty($sa['client_email']) || empty($sa['private_key'])) {
-        fail(503, 'Google Drive service account is not configured correctly.');
-    }
-    $now = time();
-    $b64 = fn(string $v): string => rtrim(strtr(base64_encode($v), '+/', '-_'), '=');
-    $unsigned = $b64(json_encode(['alg' => 'RS256', 'typ' => 'JWT'])) . '.' . $b64(json_encode([
-        'iss' => $sa['client_email'], 'scope' => 'https://www.googleapis.com/auth/drive',
-        'aud' => 'https://oauth2.googleapis.com/token', 'iat' => $now, 'exp' => $now + 3600,
-    ]));
-    $sig = '';
-    if (!openssl_sign($unsigned, $sig, $sa['private_key'], OPENSSL_ALGO_SHA256)) {
-        fail(502, 'Could not sign the Google Drive token request.');
-    }
+
     $ch = curl_init('https://oauth2.googleapis.com/token');
     curl_setopt_array($ch, [
-        CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20,
-        CURLOPT_POSTFIELDS => http_build_query([
-            'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-            'assertion'  => $unsigned . '.' . $b64($sig),
+        CURLOPT_POST           => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 20,
+        CURLOPT_POSTFIELDS     => http_build_query([
+            'client_id'     => $clientId,
+            'client_secret' => $clientSecret,
+            'refresh_token' => $refreshToken,
+            'grant_type'    => 'refresh_token',
         ]),
     ]);
-    $res = curl_exec($ch);
+    $res  = curl_exec($ch);
     $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
+
     $json = json_decode((string)$res, true);
     if ($code !== 200 || empty($json['access_token'])) {
-        fail(502, 'Google Drive authentication failed.');
+        $err = $json['error_description'] ?? $json['error'] ?? 'unknown error';
+        fail(502, 'Google Drive OAuth token refresh failed: ' . $err);
     }
-    $cached = (string)$json['access_token'];
-    $expires = $now + (int)($json['expires_in'] ?? 3000);
+
+    $cached  = (string)$json['access_token'];
+    $expires = time() + (int)($json['expires_in'] ?? 3000);
     return $cached;
 }
-
+ 
 function drive_upload(string $tmp, string $filename, string $mime): string
 {
     $meta = ['name' => $filename, 'mimeType' => $mime];
@@ -1766,6 +1763,7 @@ function dispatch(array $routes): void
 }
 
 require __DIR__ . '/features.php';
+require __DIR__ . '/providers.php';
 require __DIR__ . '/ai.php';
 
 if (PHP_SAPI === 'cli') {
