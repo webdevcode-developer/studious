@@ -46,6 +46,12 @@ services:
         sync: false
       - key: TOKEN_TTL_DAYS
         value: "30"
+      - key: OPENROUTER_API_KEY    # https://openrouter.ai/keys
+        sync: false
+      - key: AI_MODEL
+        value: google/gemini-3.5-flash
+      - key: UPLOADS_PER_DAY
+        value: "10"
       - key: PAYSTACK_SECRET_KEY
         sync: false
       - key: PAYSTACK_CURRENCY

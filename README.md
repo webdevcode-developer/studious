@@ -5,7 +5,10 @@ Past questions and study materials for tertiary students, with Paystack-powered 
 ```
 studious/
 ├── backend/                 PHP API  → Render (Docker) + Clever Cloud MySQL
-│   ├── api.php              ALL endpoints, router, auto DB setup, Paystack, file storage
+│   ├── api.php              router, auth, database + migrations, Paystack, file storage
+│   ├── features.php         paginated lists, institutions, study tools, administration
+│   ├── ai.php               contributor uploads, AI extraction, approval queue
+│   ├── worker.php           background processor (CLI only)
 │   ├── .htaccess            routes every request to api.php, forwards Authorization, blocks secrets
 │   ├── .env.example         every secret / setting (copy to .env)
 │   ├── Dockerfile, docker-entrypoint.sh
@@ -69,28 +72,38 @@ Subscriptions are one-time passes with a fixed duration (not auto-renewing).
 
 **4. Wire the URLs together.** On Render set `FRONTEND_URL` and `ALLOWED_ORIGINS` to the Netlify URL and `API_URL` to the Render URL. Add the Paystack webhook URL.
 
+## AI extraction (OpenRouter)
+
+Upload → queued → worker reads it → questions/material details are stored as *pending* → an admin edits and approves.
+Nothing is visible to students before approval.
+
+1. Create a key at https://openrouter.ai/keys, add credit, and set `OPENROUTER_API_KEY`.
+2. `AI_MODEL` chooses the model (default `google/gemini-3.5-flash`; it must accept images and files). For poor scans try `AI_PDF_ENGINE=mistral-ocr` (charged per page).
+3. **Docker / Render** starts the worker automatically. **XAMPP / shared hosting:** either run `php backend/worker.php` in a terminal, schedule `php backend/worker.php --once`, or do nothing: with `AI_INLINE_FALLBACK=true` the web server processes the job after replying.
+4. Without a key, uploads go straight to manual review.
+
+Uploaded files are sent to OpenRouter and the model provider. Say so in your privacy notice.
+
+## Institutions and departments
+
+Students type to filter at sign-up, and can add a missing institution or department. Near-duplicates ("Dept. of Computer Science") are matched to the existing entry. New entries are marked *unverified*: under **Admin → Institutions**, verify, rename, disable or merge them.
+
+## Upgrading from 2.x
+
+Back up the database, deploy the **backend first**, then the frontend. New tables and columns are created on the first request; existing data is kept. Set `AUTO_SETUP=true` for that first run. `GET /departments` now needs `school_id`, `/admin/taxonomy` was replaced by `/admin/schools` and `/admin/departments`, and list endpoints take `page` and `limit`.
+
 ## API reference
 
-Base URL = the backend folder (XAMPP) or the Render URL. Authenticated calls send `Authorization: Bearer <token>`.
+The full route table is at the bottom of `api.php`, and `GET /` lists every endpoint. Authenticated calls send `Authorization: Bearer <token>`.
 
-| Method | Path | Access | Purpose |
-|---|---|---|---|
-| GET | `/health`, `/meta` | public | status / app info |
-| POST | `/auth/register`, `/auth/login` | public | returns `{token, user}` |
-| POST | `/auth/logout` · GET `/auth/me` | user | |
-| GET | `/schools`, `/departments?school_id=`, `/plans`, `/catalog` | public | lookups, question previews |
-| GET | `/dashboard`, `/questions`, `/materials` | user | answers/explanations/download links only with an active subscription |
-| GET | `/download?…` | signed link | streams a file (links are issued by `/questions` and `/materials`) |
-| GET | `/payments` · POST `/payments/initialize` · GET `/payments/verify?reference=` | user | Paystack |
-| POST | `/payments/webhook` | Paystack signature | `charge.success` |
-| GET/POST | `/admin/questions`, `/admin/questions/import`, `/admin/materials`, `/admin/plans`, `/admin/schools`, `/admin/departments` | admin | create / list |
-| POST | `/admin/{questions,materials,plans,schools,departments,users}/{id}/toggle` | admin | publish / activate |
-| GET | `/admin/overview`, `/admin/payments`, `/admin/taxonomy`, `/admin/users` | admin | |
-| POST | `/admin/payments/{id}/verify` | admin | re-check a pending payment with Paystack |
+## Install as an app
+
+Served over HTTPS (or `localhost`), the site is installable: Chrome/Edge/Android show **Install**, iPhone uses Share → *Add to Home Screen*. The app shell works offline; saved questions are kept for offline reading. After changing frontend files, bump `VERSION` in `sw.js`.
 
 ## Notes
 
 - Routing in the frontend uses `#/hash` URLs, so it works from any folder (XAMPP) and on Netlify without rewrite rules.
 - CSV import accepts institution/department **names** (or ids). See `frontend/assets/samples/sample-questions.csv`.
 - Sign-in is rate-limited (8 failures per email / 30 per IP in 15 minutes).
-- Still to add before launch: email verification and password reset, audit logs, and confirmation that you hold the rights to the past papers you upload.
+- Password resets use a one-time code issued by an admin (**Admin → Users**); no email service is required.
+- Still to add before launch: email verification, emailed password reset, and confirmation that you hold the rights to the past papers you upload.
