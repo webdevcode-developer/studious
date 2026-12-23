@@ -46,7 +46,7 @@ AcceptPathInfo On
     RewriteRule ^uploads(/|$) - [F,L]
 
     # Library and worker scripts are never called directly
-    RewriteRule ^(features|ai|worker)\.php$ - [F,L]
+    RewriteRule ^(features|ai|providers|worker)\.php$ - [F,L]
 
     # Everything that is not an existing file or directory goes to the router
     RewriteCond %{REQUEST_FILENAME} !-f
