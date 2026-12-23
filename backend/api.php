@@ -18,8 +18,9 @@ declare(strict_types=1);
 ini_set('display_errors', '0');
 error_reporting(E_ALL);
 
-const APP_VERSION    = '2.0.0';
-const SCHEMA_VERSION = 1;
+const APP_VERSION    = '3.0.0';
+const SCHEMA_VERSION = 2;
+define('STUDIOUS', true);
 
 /* =========================================================================
  * 1. ENVIRONMENT (.env loader + helpers)
@@ -257,9 +258,18 @@ function frontend_url(): string
  * 3. DATABASE (connection, automatic creation + migrations)
  * ========================================================================= */
 
-function db(): PDO
+function db_disconnect(): void
+{
+    db(true);
+}
+
+function db(bool $disconnect = false): ?PDO
 {
     static $pdo = null;
+    if ($disconnect) {
+        $pdo = null;
+        return null;
+    }
     if ($pdo instanceof PDO) {
         return $pdo;
     }
@@ -335,6 +345,7 @@ function run_setup(PDO $pdo, string $sig): void
         foreach (schema_statements() as $sql) {
             $pdo->exec($sql);
         }
+        migrate_columns($pdo);
 
         if ((int)$pdo->query('SELECT COUNT(*) FROM plans')->fetchColumn() === 0) {
             $ins = $pdo->prepare('INSERT INTO plans(name,description,price,duration_days) VALUES(?,?,?,?)');
@@ -365,6 +376,27 @@ function run_setup(PDO $pdo, string $sig): void
         $pdo->prepare('REPLACE INTO app_meta(meta_key, meta_value) VALUES(?, ?)')->execute(['schema_version', (string)SCHEMA_VERSION]);
     } finally {
         $pdo->query("SELECT RELEASE_LOCK('studious_setup')")->fetchColumn();
+    }
+}
+
+/** Adds columns introduced after version 1 to existing installations. */
+function migrate_columns(PDO $pdo): void
+{
+    $columns = [
+        ['questions', 'ai_answer', 'TINYINT(1) NOT NULL DEFAULT 0'],
+        ['questions', 'contributor_id', 'BIGINT UNSIGNED NULL'],
+        ['materials', 'contributor_id', 'BIGINT UNSIGNED NULL'],
+        ['schools', 'is_verified', 'TINYINT(1) NOT NULL DEFAULT 1'],
+        ['schools', 'created_by', 'BIGINT UNSIGNED NULL'],
+        ['departments', 'is_verified', 'TINYINT(1) NOT NULL DEFAULT 1'],
+        ['departments', 'created_by', 'BIGINT UNSIGNED NULL'],
+    ];
+    $has = $pdo->prepare('SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=?');
+    foreach ($columns as [$table, $column, $type]) {
+        $has->execute([$table, $column]);
+        if (!(int)$has->fetchColumn()) {
+            $pdo->exec("ALTER TABLE {$table} ADD COLUMN {$column} {$type}");
+        }
     }
 }
 
@@ -514,6 +546,136 @@ function schema_statements(): array
             CONSTRAINT fk_sub_payment FOREIGN KEY(payment_request_id) REFERENCES payment_requests(id),
             INDEX idx_sub_access(user_id,status,starts_at,ends_at)
         ) ENGINE=InnoDB",
+
+        "CREATE TABLE IF NOT EXISTS submissions(
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NOT NULL,
+            kind ENUM('question','material') NOT NULL,
+            school_id BIGINT UNSIGNED NOT NULL,
+            department_id BIGINT UNSIGNED NOT NULL,
+            level VARCHAR(30) NOT NULL,
+            curriculum_version VARCHAR(100) NOT NULL DEFAULT '',
+            course_code VARCHAR(40) NOT NULL DEFAULT '',
+            title VARCHAR(240) NOT NULL DEFAULT '',
+            exam_year SMALLINT UNSIGNED NULL,
+            description TEXT NULL,
+            status ENUM('queued','processing','review','approved','rejected','failed') NOT NULL DEFAULT 'queued',
+            progress TINYINT UNSIGNED NOT NULL DEFAULT 0,
+            stage VARCHAR(160) NOT NULL DEFAULT '',
+            error VARCHAR(500) NULL,
+            attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
+            run_after DATETIME NULL,
+            locked_at DATETIME NULL,
+            locked_by CHAR(24) NULL,
+            ai_model VARCHAR(120) NULL,
+            ai_result MEDIUMTEXT NULL,
+            reviewer_id BIGINT UNSIGNED NULL,
+            reviewed_at DATETIME NULL,
+            review_note VARCHAR(500) NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT fk_s_user FOREIGN KEY(user_id) REFERENCES users(id),
+            CONSTRAINT fk_s_school FOREIGN KEY(school_id) REFERENCES schools(id),
+            CONSTRAINT fk_s_dept FOREIGN KEY(department_id) REFERENCES departments(id),
+            INDEX idx_s_queue(status,run_after),
+            INDEX idx_s_user(user_id,created_at)
+        ) ENGINE=InnoDB",
+
+        "CREATE TABLE IF NOT EXISTS submission_files(
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            submission_id BIGINT UNSIGNED NOT NULL,
+            file_name VARCHAR(255) NOT NULL,
+            original_name VARCHAR(180) NOT NULL DEFAULT '',
+            file_type VARCHAR(12) NOT NULL,
+            file_size BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            file_hash CHAR(64) NOT NULL,
+            CONSTRAINT fk_sf_sub FOREIGN KEY(submission_id) REFERENCES submissions(id) ON DELETE CASCADE,
+            INDEX idx_sf_hash(file_hash),
+            INDEX idx_sf_name(file_name)
+        ) ENGINE=InnoDB",
+
+        "CREATE TABLE IF NOT EXISTS submission_items(
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            submission_id BIGINT UNSIGNED NOT NULL,
+            course_code VARCHAR(40) NOT NULL DEFAULT '',
+            title VARCHAR(240) NOT NULL DEFAULT '',
+            exam_year SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+            question_text MEDIUMTEXT NOT NULL,
+            options_json JSON NULL,
+            correct_answer MEDIUMTEXT NULL,
+            explanation MEDIUMTEXT NULL,
+            ai_answer TINYINT(1) NOT NULL DEFAULT 0,
+            is_duplicate TINYINT(1) NOT NULL DEFAULT 0,
+            note VARCHAR(255) NOT NULL DEFAULT '',
+            status ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending',
+            question_id BIGINT UNSIGNED NULL,
+            CONSTRAINT fk_si_sub FOREIGN KEY(submission_id) REFERENCES submissions(id) ON DELETE CASCADE,
+            INDEX idx_si_sub(submission_id,status)
+        ) ENGINE=InnoDB",
+
+        "CREATE TABLE IF NOT EXISTS bookmarks(
+            user_id BIGINT UNSIGNED NOT NULL,
+            question_id BIGINT UNSIGNED NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(user_id,question_id),
+            CONSTRAINT fk_bm_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+            CONSTRAINT fk_bm_q FOREIGN KEY(question_id) REFERENCES questions(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB",
+
+        "CREATE TABLE IF NOT EXISTS attempts(
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NOT NULL,
+            course_code VARCHAR(40) NOT NULL DEFAULT '',
+            total SMALLINT UNSIGNED NOT NULL,
+            score SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+            duration_seconds INT UNSIGNED NOT NULL,
+            question_ids TEXT NOT NULL,
+            answers TEXT NULL,
+            submitted_at DATETIME NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT fk_at_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+            INDEX idx_at_user(user_id,id)
+        ) ENGINE=InnoDB",
+
+        "CREATE TABLE IF NOT EXISTS reports(
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NOT NULL,
+            question_id BIGINT UNSIGNED NOT NULL,
+            reason VARCHAR(30) NOT NULL,
+            details VARCHAR(1000) NOT NULL DEFAULT '',
+            status ENUM('open','resolved') NOT NULL DEFAULT 'open',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT fk_r_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+            CONSTRAINT fk_r_q FOREIGN KEY(question_id) REFERENCES questions(id) ON DELETE CASCADE,
+            INDEX idx_r_status(status,id)
+        ) ENGINE=InnoDB",
+
+        "CREATE TABLE IF NOT EXISTS notifications(
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NOT NULL,
+            title VARCHAR(160) NOT NULL,
+            body VARCHAR(500) NOT NULL,
+            link VARCHAR(120) NOT NULL DEFAULT '',
+            read_at DATETIME NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT fk_n_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+            INDEX idx_n_user(user_id,read_at)
+        ) ENGINE=InnoDB",
+
+        "CREATE TABLE IF NOT EXISTS audit_log(
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NULL,
+            action VARCHAR(60) NOT NULL,
+            target VARCHAR(120) NOT NULL DEFAULT '',
+            details VARCHAR(255) NOT NULL DEFAULT '',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB",
+
+        "CREATE TABLE IF NOT EXISTS password_resets(
+            user_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+            code_hash CHAR(64) NOT NULL,
+            expires_at DATETIME NOT NULL,
+            CONSTRAINT fk_pr_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB",
     ];
 }
 
@@ -531,7 +693,7 @@ function seed_demo_content(PDO $pdo): void
         WHERE s.name='Demo University' AND NOT EXISTS(SELECT 1 FROM questions WHERE course_code='CSC201' AND title='Introduction to Algorithms')");
     // Ladoke Akintola University Of Technology
     $pdo->exec("INSERT IGNORE INTO schools(name,short_name) VALUES('Ladoke Akintola University Of Technology','LAUTECH')");
-    $pdo->exec("INSERT INTO departments (school_id,name) VALUES
+    $pdo->exec("INSERT IGNORE INTO departments (school_id,name) VALUES
         -- Faculty of Computing and Informatics
         ((SELECT id FROM schools WHERE name='Ladoke Akintola University Of Technology'), 'Department of Computer Science'),
         ((SELECT id FROM schools WHERE name='Ladoke Akintola University Of Technology'), 'Department of Cyber Security Science'),
@@ -878,7 +1040,7 @@ function settle_payment(string $reference): array
 
         if ($pStatus === 'success') {
             $currency = strtoupper(env('PAYSTACK_CURRENCY', 'NGN'));
-            if ((int)($data['requested_amount'] ?? 0) !== kobo($r['amount']) || strtoupper((string)($data['currency'] ?? '')) !== $currency) {
+            if ((int)($data['amount'] ?? 0) !== kobo($r['amount']) || strtoupper((string)($data['currency'] ?? '')) !== $currency) {
                 $pdo->prepare("UPDATE payment_requests SET status='failed', gateway_response=? WHERE id=?")
                     ->execute(['Amount or currency mismatch', $r['id']]);
                 $pdo->commit();
@@ -966,28 +1128,34 @@ function h_register(array $p = []): never
     $name = inp('name');
     $email = strtolower(inp('email'));
     $password = (string)(input()['password'] ?? '');
-    $school = (int)inp('school_id');
-    $dept = (int)inp('department_id');
     $level = inp('level');
-    if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 8 || !$school || !$dept || $level === '') {
-        fail(422, 'Name, a valid email, an 8+ character password, institution, department and level are required.');
+    if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 8 || $level === '') {
+        fail(422, 'Name, a valid email, an 8+ character password and level are required.');
     }
     $pdo = db();
-    $q = $pdo->prepare('SELECT id FROM departments WHERE id=? AND school_id=? AND is_active=1');
-    $q->execute([$dept, $school]);
-    if (!$q->fetch()) {
-        fail(422, 'That department does not belong to the selected institution.');
+    $q = $pdo->prepare('SELECT 1 FROM users WHERE email=?');
+    $q->execute([$email]);
+    if ($q->fetchColumn()) {
+        fail(409, 'That email is already registered.');
     }
+    // A new institution/department is only kept if the account itself is created.
+    $pdo->beginTransaction();
     try {
+        [$school, $dept, $added] = resolve_school_department();
         $pdo->prepare("INSERT INTO users(name,email,password_hash,role,school_id,department_id,level) VALUES(?,?,?,'student',?,?,?)")
-            ->execute([$name, $email, password_hash($password, PASSWORD_DEFAULT), $school, $dept, $level]);
-    } catch (PDOException $e) {
-        if ($e->getCode() === '23000') {
+            ->execute([mb_substr($name, 0, 160), $email, password_hash($password, PASSWORD_DEFAULT), $school, $dept, mb_substr($level, 0, 30)]);
+        $id = (int)$pdo->lastInsertId();
+        record_suggestions($added, $id);
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        if ($e instanceof PDOException && $e->getCode() === '23000') {
             fail(409, 'That email is already registered.');
         }
         throw $e;
     }
-    $id = (int)$pdo->lastInsertId();
     $q = $pdo->prepare('SELECT id,name,email,role,school_id,department_id,level FROM users WHERE id=?');
     $q->execute([$id]);
     ok(['token' => issue_token($id), 'user' => public_user($q->fetch())], 201);
@@ -1024,19 +1192,6 @@ function h_me(array $p = []): never
     ok(['user' => auth_user()]);
 }
 
-function h_schools(array $p = []): never
-{
-    ok(['data' => db()->query('SELECT id,name,short_name FROM schools WHERE is_active=1 ORDER BY name')->fetchAll()]);
-}
-
-function h_departments(array $p = []): never
-{
-    $sid = (int)($_GET['school_id'] ?? 0);
-    $q = db()->prepare('SELECT id,school_id,name FROM departments WHERE is_active=1 AND (?=0 OR school_id=?) ORDER BY name');
-    $q->execute([$sid, $sid]);
-    ok(['data' => $q->fetchAll()]);
-}
-
 function h_plans(array $p = []): never
 {
     $rows = db()->query('SELECT id,name,description,price,duration_days FROM plans WHERE is_active=1 ORDER BY price')->fetchAll();
@@ -1046,28 +1201,6 @@ function h_plans(array $p = []): never
         $r['duration_days'] = (int)$r['duration_days'];
     }
     ok(['data' => $rows]);
-}
-
-function h_catalog(array $p = []): never
-{
-    $sql = 'SELECT q.id,q.title,q.course_code,q.exam_year,q.level,s.name AS school,d.name AS department
-            FROM questions q JOIN schools s ON s.id=q.school_id JOIN departments d ON d.id=q.department_id
-            WHERE q.is_published=1';
-    $args = [];
-    if ((int)($_GET['school_id'] ?? 0) > 0) {
-        $sql .= ' AND q.school_id=?';
-        $args[] = (int)$_GET['school_id'];
-    }
-    $term = trim((string)($_GET['q'] ?? ''));
-    if ($term !== '') {
-        $sql .= ' AND (q.title LIKE ? OR q.course_code LIKE ?)';
-        $args[] = "%{$term}%";
-        $args[] = "%{$term}%";
-    }
-    $sql .= ' ORDER BY q.created_at DESC LIMIT 30';
-    $q = db()->prepare($sql);
-    $q->execute($args);
-    ok(['data' => $q->fetchAll()]);
 }
 
 /** Signed download. No bearer header needed so <img> and <a> tags work from the static frontend. */
@@ -1095,9 +1228,19 @@ function h_download(array $p = []): never
         }
         $title = $rec['title'];
         $ext = strtolower($rec['file_type']);
+    } elseif ($kind === 's') {
+        $q = $pdo->prepare("SELECT f.original_name, f.file_type FROM submission_files f JOIN submissions x ON x.id=f.submission_id
+                            JOIN users u ON u.id=? AND u.is_active=1 WHERE f.file_name=? AND (u.role='admin' OR u.id=x.user_id) LIMIT 1");
+        $q->execute([$uid, $file]);
+        $rec = $q->fetch();
+        if (!$rec) {
+            fail(404, 'File not found.');
+        }
+        $title = pathinfo((string)$rec['original_name'], PATHINFO_FILENAME);
+        $ext = strtolower($rec['file_type']);
     } elseif ($kind === 'q') {
-        $q = $pdo->prepare('SELECT title FROM questions WHERE image_file=? AND is_published=1 LIMIT 1');
-        $q->execute([$file]);
+        $q = $pdo->prepare('SELECT q.title FROM questions q WHERE q.image_file=? AND (q.is_published=1 OR EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.role=\'admin\')) LIMIT 1');
+        $q->execute([$file, $uid]);
         $rec = $q->fetch();
         if (!$rec) {
             fail(404, 'File not found.');
@@ -1145,107 +1288,6 @@ function h_download(array $p = []): never
 /* =========================================================================
  * 8. ROUTE HANDLERS — SIGNED-IN STUDENTS
  * ========================================================================= */
-
-function h_dashboard(array $p = []): never
-{
-    $u = auth_user();
-    $pdo = db();
-    $school = $u['school_id'] ?? 0;
-    $q = $pdo->prepare('SELECT COUNT(*) FROM questions WHERE is_published=1 AND (?=0 OR school_id=?)');
-    $q->execute([$school, $school]);
-    $questions = (int)$q->fetchColumn();
-    $q = $pdo->prepare('SELECT COUNT(*) FROM materials WHERE is_published=1 AND (?=0 OR school_id=?)');
-    $q->execute([$school, $school]);
-    $materials = (int)$q->fetchColumn();
-    $sub = active_subscription((int)$u['id']);
-    ok([
-        'user' => $u,
-        'counts' => ['questions' => $questions, 'materials' => $materials],
-        'premium' => user_has_access($u),
-        'subscription' => $sub ? ['plan' => $sub['name'], 'starts_at' => $sub['starts_at'], 'ends_at' => $sub['access_until'] ?: $sub['ends_at']] : null,
-    ]);
-}
-
-function h_questions(array $p = []): never
-{
-    $u = auth_user();
-    $admin = $u['role'] === 'admin';
-    $premium = user_has_access($u);
-    $where = ['q.is_published=1'];
-    $args = [];
-
-    $school = $admin ? (int)($_GET['school_id'] ?? 0) : (int)$u['school_id'];
-    $dept = $admin ? (int)($_GET['department_id'] ?? 0) : (int)$u['department_id'];
-    if ($school) { $where[] = 'q.school_id=?'; $args[] = $school; }
-    if ($dept) { $where[] = 'q.department_id=?'; $args[] = $dept; }
-    $level = array_key_exists('level', $_GET) ? trim((string)$_GET['level']) : ($admin ? '' : $u['level']);
-    if ($level !== '') { $where[] = 'q.level=?'; $args[] = $level; }
-    $course = trim((string)($_GET['course'] ?? ''));
-    if ($course !== '') { $where[] = 'q.course_code LIKE ?'; $args[] = "%{$course}%"; }
-    $term = trim((string)($_GET['q'] ?? ''));
-    if ($term !== '') { $where[] = '(q.title LIKE ? OR q.question_text LIKE ?)'; $args[] = "%{$term}%"; $args[] = "%{$term}%"; }
-    $id = (int)($_GET['id'] ?? 0);
-    if ($id) { $where[] = 'q.id=?'; $args[] = $id; }
-
-    $page = max(1, (int)($_GET['page'] ?? 1));
-    $limit = min(50, max(1, (int)($_GET['limit'] ?? 20)));
-    $offset = ($page - 1) * $limit;
-    $cond = implode(' AND ', $where);
-
-    $pdo = db();
-    $c = $pdo->prepare("SELECT COUNT(*) FROM questions q WHERE {$cond}");
-    $c->execute($args);
-    $total = (int)$c->fetchColumn();
-
-    $q = $pdo->prepare(
-        "SELECT q.*, s.name AS school, d.name AS department FROM questions q
-         JOIN schools s ON s.id=q.school_id JOIN departments d ON d.id=q.department_id
-         WHERE {$cond} ORDER BY q.course_code, q.exam_year DESC, q.id LIMIT {$limit} OFFSET {$offset}"
-    );
-    $q->execute($args);
-    $out = [];
-    foreach ($q->fetchAll() as $r) {
-        $out[] = [
-            'id' => (int)$r['id'], 'course_code' => $r['course_code'], 'title' => $r['title'],
-            'exam_year' => (int)$r['exam_year'], 'level' => $r['level'], 'curriculum_version' => $r['curriculum_version'],
-            'school' => $r['school'], 'department' => $r['department'], 'question_text' => $r['question_text'],
-            'options' => $r['options_json'] ? json_decode($r['options_json'], true) : null,
-            'image_url' => $r['image_file'] ? sign_file_url($r['image_file'], 'q', (int)$u['id']) : null,
-            // Answers and notes are never sent to non-subscribers.
-            'correct_answer' => $premium ? $r['correct_answer'] : null,
-            'explanation' => $premium ? $r['explanation'] : null,
-        ];
-    }
-    ok(['premium' => $premium, 'page' => $page, 'limit' => $limit, 'total' => $total, 'data' => $out]);
-}
-
-function h_materials(array $p = []): never
-{
-    $u = auth_user();
-    $admin = $u['role'] === 'admin';
-    $premium = user_has_access($u);
-    $where = ['m.is_published=1'];
-    $args = [];
-    $school = $admin ? (int)($_GET['school_id'] ?? 0) : (int)$u['school_id'];
-    if ($school) { $where[] = 'm.school_id=?'; $args[] = $school; }
-    if ((int)($_GET['department_id'] ?? 0) > 0) { $where[] = 'm.department_id=?'; $args[] = (int)$_GET['department_id']; }
-    $q = db()->prepare(
-        'SELECT m.id,m.level,m.curriculum_version,m.course_code,m.title,m.description,m.file_name,m.file_type,m.file_size,d.name AS department
-         FROM materials m JOIN departments d ON d.id=m.department_id
-         WHERE ' . implode(' AND ', $where) . ' ORDER BY m.created_at DESC LIMIT 100'
-    );
-    $q->execute($args);
-    $out = [];
-    foreach ($q->fetchAll() as $r) {
-        $out[] = [
-            'id' => (int)$r['id'], 'level' => $r['level'], 'curriculum_version' => $r['curriculum_version'],
-            'course_code' => $r['course_code'], 'title' => $r['title'], 'description' => $r['description'],
-            'file_type' => $r['file_type'], 'file_size' => (int)$r['file_size'], 'department' => $r['department'],
-            'download_url' => $premium ? sign_file_url($r['file_name'], 'm', (int)$u['id']) : null,
-        ];
-    }
-    ok(['premium' => $premium, 'data' => $out]);
-}
 
 /* ---- Payments ---- */
 
@@ -1303,13 +1345,6 @@ function h_payment_verify(array $p = []): never
     ok(['payment' => settle_payment($reference)]);
 }
 
-function h_payments_mine(array $p = []): never
-{
-    $q = db()->prepare('SELECT r.*, p.name AS plan_name FROM payment_requests r JOIN plans p ON p.id=r.plan_id WHERE r.user_id=? ORDER BY r.created_at DESC LIMIT 100');
-    $q->execute([auth_user()['id']]);
-    ok(['data' => array_map('payment_view', $q->fetchAll())]);
-}
-
 /** Paystack webhook: configure https://YOUR-API/payments/webhook in the Paystack dashboard. */
 function h_payment_webhook(array $p = []): never
 {
@@ -1357,6 +1392,7 @@ function toggle_row(string $table, int $id): void
     if ($v === false) {
         fail(404, 'Record not found.');
     }
+    audit('toggle', "{$table}:{$id}", $col . '=' . $v);
 }
 
 function assert_dept_in_school(int $school, int $dept): void
@@ -1368,33 +1404,7 @@ function assert_dept_in_school(int $school, int $dept): void
     }
 }
 
-function h_admin_overview(array $p = []): never
-{
-    $pdo = db();
-    $count = fn(string $sql): int => (int)$pdo->query($sql)->fetchColumn();
-    ok([
-        'students'  => $count("SELECT COUNT(*) FROM users WHERE role='student'"),
-        'questions' => $count('SELECT COUNT(*) FROM questions'),
-        'materials' => $count('SELECT COUNT(*) FROM materials'),
-        'payments'  => $count('SELECT COUNT(*) FROM payment_requests'),
-        'pending'   => $count("SELECT COUNT(*) FROM payment_requests WHERE status='pending'"),
-        'active_subscriptions' => $count("SELECT COUNT(*) FROM subscriptions WHERE status='active' AND starts_at<=NOW() AND ends_at>NOW()"),
-        'revenue'   => (float)$pdo->query("SELECT COALESCE(SUM(amount),0) FROM payment_requests WHERE status='success'")->fetchColumn(),
-    ]);
-}
-
 /* ---- questions ---- */
-
-function h_admin_questions_list(array $p = []): never
-{
-    $rows = db()->query(
-        'SELECT q.id,q.course_code,q.title,q.level,q.curriculum_version,q.exam_year,q.is_published,s.name AS school,d.name AS department
-         FROM questions q JOIN schools s ON s.id=q.school_id JOIN departments d ON d.id=q.department_id
-         ORDER BY q.created_at DESC, q.id DESC LIMIT 200'
-    )->fetchAll();
-    foreach ($rows as &$r) { $r['is_published'] = (bool)$r['is_published']; }
-    ok(['data' => $rows]);
-}
 
 function h_admin_questions_create(array $p = []): never
 {
@@ -1514,17 +1524,6 @@ function h_admin_questions_toggle(array $p): never
 
 /* ---- materials ---- */
 
-function h_admin_materials_list(array $p = []): never
-{
-    $rows = db()->query(
-        'SELECT m.id,m.title,m.course_code,m.level,m.file_type,m.file_size,m.is_published,s.name AS school,d.name AS department
-         FROM materials m JOIN schools s ON s.id=m.school_id JOIN departments d ON d.id=m.department_id
-         ORDER BY m.created_at DESC, m.id DESC LIMIT 200'
-    )->fetchAll();
-    foreach ($rows as &$r) { $r['is_published'] = (bool)$r['is_published']; }
-    ok(['data' => $rows]);
-}
-
 function h_admin_materials_create(array $p = []): never
 {
     $school = (int)inp('school_id');
@@ -1560,20 +1559,6 @@ function h_admin_materials_toggle(array $p): never
 
 /* ---- payments ---- */
 
-function h_admin_payments_list(array $p = []): never
-{
-    $rows = db()->query(
-        'SELECT r.*, u.name AS user_name, u.email, p.name AS plan_name
-         FROM payment_requests r JOIN users u ON u.id=r.user_id JOIN plans p ON p.id=r.plan_id
-         ORDER BY r.created_at DESC, r.id DESC LIMIT 200'
-    )->fetchAll();
-    $out = [];
-    foreach ($rows as $r) {
-        $out[] = payment_view($r) + ['user_name' => $r['user_name'], 'email' => $r['email'], 'gateway_response' => $r['gateway_response']];
-    }
-    ok(['data' => $out]);
-}
-
 function h_admin_payments_verify(array $p): never
 {
     $q = db()->prepare('SELECT reference FROM payment_requests WHERE id=?');
@@ -1586,17 +1571,6 @@ function h_admin_payments_verify(array $p): never
 }
 
 /* ---- plans ---- */
-
-function h_admin_plans_list(array $p = []): never
-{
-    $rows = db()->query('SELECT id,name,description,price,duration_days,is_active FROM plans ORDER BY price')->fetchAll();
-    foreach ($rows as &$r) {
-        $r['price'] = (float)$r['price'];
-        $r['duration_days'] = (int)$r['duration_days'];
-        $r['is_active'] = (bool)$r['is_active'];
-    }
-    ok(['data' => $rows]);
-}
 
 function h_admin_plans_create(array $p = []): never
 {
@@ -1617,16 +1591,6 @@ function h_admin_plans_toggle(array $p): never
 }
 
 /* ---- institutions & departments ---- */
-
-function h_admin_taxonomy(array $p = []): never
-{
-    $pdo = db();
-    $schools = $pdo->query('SELECT id,name,short_name,is_active FROM schools ORDER BY name')->fetchAll();
-    $depts = $pdo->query('SELECT d.id,d.school_id,d.name,d.is_active,s.name AS school FROM departments d JOIN schools s ON s.id=d.school_id ORDER BY s.name,d.name')->fetchAll();
-    foreach ($schools as &$s) { $s['id'] = (int)$s['id']; $s['is_active'] = (bool)$s['is_active']; }
-    foreach ($depts as &$d) { $d['id'] = (int)$d['id']; $d['school_id'] = (int)$d['school_id']; $d['is_active'] = (bool)$d['is_active']; }
-    ok(['schools' => $schools, 'departments' => $depts]);
-}
 
 function h_admin_school_create(array $p = []): never
 {
@@ -1669,17 +1633,6 @@ function h_admin_department_toggle(array $p): never
 }
 
 /* ---- users ---- */
-
-function h_admin_users_list(array $p = []): never
-{
-    $rows = db()->query(
-        'SELECT u.id,u.name,u.email,u.role,u.level,u.is_active,u.created_at,s.name AS school,d.name AS department
-         FROM users u LEFT JOIN schools s ON s.id=u.school_id LEFT JOIN departments d ON d.id=u.department_id
-         ORDER BY u.created_at DESC, u.id DESC LIMIT 300'
-    )->fetchAll();
-    foreach ($rows as &$r) { $r['id'] = (int)$r['id']; $r['is_active'] = (bool)$r['is_active']; }
-    ok(['data' => $rows]);
-}
 
 function h_admin_users_toggle(array $p): never
 {
@@ -1728,13 +1681,51 @@ $ROUTES = [
     ['GET',  '/admin/plans',                   'h_admin_plans_list',          'admin'],
     ['POST', '/admin/plans',                   'h_admin_plans_create',        'admin'],
     ['POST', '/admin/plans/{id}/toggle',       'h_admin_plans_toggle',        'admin'],
-    ['GET',  '/admin/taxonomy',                'h_admin_taxonomy',            'admin'],
     ['POST', '/admin/schools',                 'h_admin_school_create',       'admin'],
     ['POST', '/admin/schools/{id}/toggle',     'h_admin_school_toggle',       'admin'],
     ['POST', '/admin/departments',             'h_admin_department_create',   'admin'],
     ['POST', '/admin/departments/{id}/toggle', 'h_admin_department_toggle',   'admin'],
     ['GET',  '/admin/users',                   'h_admin_users_list',          'admin'],
     ['POST', '/admin/users/{id}/toggle',       'h_admin_users_toggle',        'admin'],
+    ['GET', '/courses', 'h_courses', 'user'],
+    ['POST', '/questions/{id}/bookmark', 'h_bookmark_toggle', 'user'],
+    ['POST', '/questions/{id}/report', 'h_report_create', 'user'],
+    ['POST', '/practice', 'h_practice_start', 'user'],
+    ['GET', '/practice', 'h_practice_history', 'user'],
+    ['POST', '/practice/{id}/submit', 'h_practice_submit', 'user'],
+    ['GET', '/notifications', 'h_notifications', 'user'],
+    ['POST', '/notifications/read', 'h_notifications_read', 'user'],
+    ['POST', '/auth/profile', 'h_profile_update', 'user'],
+    ['POST', '/auth/password', 'h_password_change', 'user'],
+    ['POST', '/auth/reset', 'h_password_reset', 'public'],
+    ['POST', '/submissions', 'h_submission_create', 'user'],
+    ['GET', '/submissions', 'h_submissions_mine', 'user'],
+    ['POST', '/submissions/{id}/cancel', 'h_submission_cancel', 'user'],
+    ['GET', '/admin/submissions', 'h_admin_submissions', 'admin'],
+    ['GET', '/admin/submissions/{id}', 'h_admin_submission_get', 'admin'],
+    ['POST', '/admin/submissions/{id}', 'h_admin_submission_update', 'admin'],
+    ['POST', '/admin/submissions/{id}/items', 'h_admin_item_add', 'admin'],
+    ['POST', '/admin/submissions/{id}/approve', 'h_admin_submission_approve', 'admin'],
+    ['POST', '/admin/submissions/{id}/reject', 'h_admin_submission_reject', 'admin'],
+    ['POST', '/admin/submissions/{id}/retry', 'h_admin_submission_retry', 'admin'],
+    ['POST', '/admin/items/{id}', 'h_admin_item_update', 'admin'],
+    ['POST', '/admin/items/{id}/{action}', 'h_admin_item_review', 'admin'],
+    ['GET', '/admin/questions/{id}', 'h_admin_question_get', 'admin'],
+    ['POST', '/admin/questions/{id}', 'h_admin_question_update', 'admin'],
+    ['POST', '/admin/questions/{id}/delete', 'h_admin_question_delete', 'admin'],
+    ['POST', '/admin/materials/{id}/delete', 'h_admin_material_delete', 'admin'],
+    ['GET', '/admin/schools', 'h_admin_schools_list', 'admin'],
+    ['POST', '/admin/schools/{id}', 'h_admin_school_update', 'admin'],
+    ['GET', '/admin/departments', 'h_admin_departments_list', 'admin'],
+    ['POST', '/admin/departments/{id}', 'h_admin_department_update', 'admin'],
+    ['POST', '/admin/users/{id}/reset-code', 'h_admin_user_reset_code', 'admin'],
+    ['POST', '/admin/schools/{id}/verify', 'h_admin_school_verify', 'admin'],
+    ['POST', '/admin/schools/{id}/merge', 'h_admin_school_merge', 'admin'],
+    ['POST', '/admin/departments/{id}/verify', 'h_admin_department_verify', 'admin'],
+    ['POST', '/admin/departments/{id}/merge', 'h_admin_department_merge', 'admin'],
+    ['GET', '/admin/reports', 'h_admin_reports', 'admin'],
+    ['POST', '/admin/reports/{id}/resolve', 'h_admin_report_resolve', 'admin'],
+    ['GET', '/admin/audit', 'h_admin_audit', 'admin'],
 ];
 
 function dispatch(array $routes): void
@@ -1746,7 +1737,7 @@ function dispatch(array $routes): void
     $path = request_route();
     $allowed = [];
     foreach ($routes as [$m, $pattern, $handler, $access]) {
-        $re = '#^' . preg_replace('#\{(\w+)\}#', '(?P<$1>[^/]+)', $pattern) . '$#';
+        $re = '#^' . preg_replace('#\{(\w+)\}#', '(?P<$1>[^/]+)', str_replace('{id}', '(?P<id>\d+)', $pattern)) . '$#';
         if (!preg_match($re, $path, $match)) {
             continue;
         }
@@ -1772,6 +1763,13 @@ function dispatch(array $routes): void
         fail(405, 'Method not allowed.');
     }
     fail(404, 'Unknown endpoint.');
+}
+
+require __DIR__ . '/features.php';
+require __DIR__ . '/ai.php';
+
+if (PHP_SAPI === 'cli') {
+    return; // worker.php includes this file for its functions only
 }
 
 send_security_headers();

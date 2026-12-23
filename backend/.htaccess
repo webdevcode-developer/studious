@@ -45,6 +45,9 @@ AcceptPathInfo On
     # Uploaded files are only served through GET /download (signed + subscription-checked)
     RewriteRule ^uploads(/|$) - [F,L]
 
+    # Library and worker scripts are never called directly
+    RewriteRule ^(features|ai|worker)\.php$ - [F,L]
+
     # Everything that is not an existing file or directory goes to the router
     RewriteCond %{REQUEST_FILENAME} !-f
     RewriteCond %{REQUEST_FILENAME} !-d

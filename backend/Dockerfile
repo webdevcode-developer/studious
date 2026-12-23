@@ -1,7 +1,9 @@
-# Studious API image (Render "Docker" runtime). curl, openssl, fileinfo and mbstring ship with the base image.
+# Studious API image (Render "Docker" runtime). zip reads DOCX uploads; curl, openssl, fileinfo and mbstring ship with the base image.
 FROM php:8.3-apache
 
-RUN docker-php-ext-install pdo_mysql \
+RUN apt-get update && apt-get install -y --no-install-recommends libzip-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && docker-php-ext-install pdo_mysql zip \
  && a2enmod rewrite headers \
  && printf '<Directory /var/www/html>\n    AllowOverride All\n    Require all granted\n</Directory>\nServerName localhost\n' > /etc/apache2/conf-available/studious.conf \
  && a2enconf studious \
