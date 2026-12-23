@@ -1,0 +1,2 @@
+# Uploaded files must only be served through api.php (/download)
+Require all denied
